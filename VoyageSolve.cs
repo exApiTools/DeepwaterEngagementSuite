@@ -17,13 +17,19 @@ public sealed class VoyageSolve
         List<MapPiece> pieces,
         IReadOnlyList<BorderEffect>[,] tileBorders,
         bool useFastSolver,
-        VoyagePlannerSettings settings = null)
+        VoyagePlannerSettings settings = null,
+        VoyageStrategyOptions strategyOptions = null)
     {
         settings ??= new VoyagePlannerSettings();
         _slowPlanner = null;
 
-        Placement = VoyagePlacementRules.Apply(pieces, tileBorders);
-        Puzzle = new VoyagePuzzle(Placement.Pieces, tileBorders, Placement.Locks);
+        Placement = VoyagePlacementRules.Apply(pieces, tileBorders, strategyOptions);
+        Puzzle = new VoyagePuzzle(
+            Placement.Pieces,
+            tileBorders,
+            Placement.Locks,
+            AllowSacrificeCornerBorderDeadEnds: Placement.AmuletClamHubActive,
+            PreferClamsAdjacentToAmulet: Placement.PreferClamsAdjacentToAmulet);
         Scorer = new VoyageScorer(Puzzle);
 
         if (useFastSolver)

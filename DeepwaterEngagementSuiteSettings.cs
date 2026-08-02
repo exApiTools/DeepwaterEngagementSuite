@@ -497,14 +497,9 @@ public class VoyageSettings
     [Menu("Show optimizer window")]
     public ToggleNode ShowOptimizerWindow { get; set; } = new ToggleNode(true);
 
-    [Menu("Draw combo labels",
-        "Overlay specialty combo pieces (Pelagic/farm rooms, starfish, rares, boxes, Lost Message) and strategy borders " +
-        "(orbs, scarabs, strong treasure anchors). No-consume borders are used for strategy but not labeled. " +
-        "Turn off for a clean voyage UI.")]
-    public ToggleNode DrawComboLabels { get; set; } = new ToggleNode(true);
-
     [Menu("Show score debug details",
-        "Verbose optimizer tables: per-tile (row,col) score breakdown and contribution sources. " +
+        "Verbose optimizer tables: per-tile (row,col) score breakdown and contribution sources, " +
+        "plus (row, col) labels on each Plan Your Voyage board tile. " +
         "Off by default — strategy labels stay available without this noise.")]
     public ToggleNode ShowScoreDebugDetails { get; set; } = new ToggleNode(false);
 
@@ -514,9 +509,9 @@ public class VoyageSettings
     [Menu("Use fast solver (exact, experimental)", "Exact branch-and-bound solver. Ignores the time limit. Per-connection border mods are ignored for now, so scores on those boards are approximate.")]
     public ToggleNode UseFastSolver { get; set; } = new ToggleNode(true);
 
-    public ToggleNode ShowAllBorderModifiers { get; set; } = new ToggleNode(true);
-    public ToggleNode ShowAllChartModifiers { get; set; } = new ToggleNode(true);
-    public ToggleNode ShowChartInventoryInformation { get; set; } = new ToggleNode(true);
+    public ToggleNode ShowAllBorderModifiers { get; set; } = new ToggleNode(false);
+    public ToggleNode ShowAllChartModifiers { get; set; } = new ToggleNode(false);
+    public ToggleNode ShowChartInventoryInformation { get; set; } = new ToggleNode(false);
 
     public ListNode ProfileSelector { get; set; } = new ListNode();
     [JsonIgnore] public ButtonNode AddProfile { get; set; } = new ButtonNode();
@@ -550,6 +545,77 @@ public class VoyageSettings
         ItemFactory = () => new VoyageChartModifier(),
         ItemFilter = (o, s) => o.Id.Value.Contains(s, StringComparison.OrdinalIgnoreCase),
     };
+
+    [Menu("Placement strategies",
+        "Enable or disable voyage placement strategies. Disabled strategies neither lock cells nor save charts for later.")]
+    public VoyageStrategySettings Strategies { get; set; } = new VoyageStrategySettings();
+}
+
+[Submenu(CollapsedByDefault = true)]
+public class VoyageStrategySettings
+{
+    [Menu("Amulet + Clams hub",
+        "On: hard-lock Clams on orthogonal neighbors of center Unique Amulet2 " +
+        "(2 when the amulet has 1–2 connections, 3 when 3–4) and hold spare amulet/clams for the combo. " +
+        "Skipped when strong treasure or orbs are present. " +
+        "Off: still put Unique Amulet2 on center only and soft-prioritize Clams on its neighbors.")]
+    public ToggleNode UniqueAmuletClamCross { get; set; } = new ToggleNode(true);
+
+    [Menu("Rare Monsters Drop X",
+        "Lock Pelagic Abyss on Divine/Annul/Ancient orb tiles (save unused Pelagic otherwise). " +
+        "Fill orb neighbors with boxes/starfish/rare combo charts; with a Divine orb, fill remaining free tiles with voyage rares. " +
+        "Holds unused strongboxes, starfish, adjacent rare T2+, and voyage rares for later.")]
+    public ToggleNode RareMonstersDrop { get; set; } = new ToggleNode(true);
+
+    [Menu("No-consume farm",
+        "Lock Soul Eater, then Anchorfield (or surplus Clams) on strong no-consume tiles when no higher strategy applies, " +
+        "and hold unused Anchorfield charts for later. " +
+        "Save Soul Eater holds them out instead of placing them.")]
+    public ToggleNode NoConsumeAnchorfield { get; set; } = new ToggleNode(true);
+
+    [Menu("Center specialty",
+        "Prefer Operative box, Lost Message, Unique Amulet1, Unique Belt, or Unique Ring on the free center tile, " +
+        "and hold unused Operative/Lost Message charts for later. " +
+        "Unique Amulet2/Belt/Ring are always center-only in the solver.")]
+    public ToggleNode CenterSpecialty { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Kishara", "Hold Kishara's Rest charts out of the solver (place boss yourself).")]
+    public ToggleNode SaveKishara { get; set; } = new ToggleNode(true);
+
+    [Menu("Save No Equipment", "Hold charts with No Equipment Drops out of the solver.")]
+    public ToggleNode SaveNoEquipment { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Fractured", "Hold charts with Fractured items out of the solver.")]
+    public ToggleNode SaveFractured { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Golden Lanterns", "Hold charts with Adjacent Golden Lanterns out of the solver.")]
+    public ToggleNode SaveGoldenLanterns { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Pantheon", "Hold charts with Pantheon items out of the solver.")]
+    public ToggleNode SavePantheon { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Soul Eater", "Hold charts with Soul Eater out of the solver.")]
+    public ToggleNode SaveSoulEater { get; set; } = new ToggleNode(false);
+
+    [Menu("Save Rare Fracture", "Hold charts with Rare Fracture out of the solver.")]
+    public ToggleNode SaveRareFracture { get; set; } = new ToggleNode(true);
+
+    [Menu("Save Rare Possessed", "Hold charts with Possessed monsters out of the solver.")]
+    public ToggleNode SaveRarePossessed { get; set; } = new ToggleNode(true);
+
+    public VoyageStrategyOptions ToOptions() => new(
+        UniqueAmuletClamCross: UniqueAmuletClamCross.Value,
+        RareMonstersDrop: RareMonstersDrop.Value,
+        NoConsumeAnchorfield: NoConsumeAnchorfield.Value,
+        CenterSpecialty: CenterSpecialty.Value,
+        SaveKishara: SaveKishara.Value,
+        SaveNoEquipment: SaveNoEquipment.Value,
+        SaveFractured: SaveFractured.Value,
+        SaveGoldenLanterns: SaveGoldenLanterns.Value,
+        SavePantheon: SavePantheon.Value,
+        SaveSoulEater: SaveSoulEater.Value,
+        SaveRareFracture: SaveRareFracture.Value,
+        SaveRarePossessed: SaveRarePossessed.Value);
 }
 
 [Submenu(CollapsedByDefault = true)]

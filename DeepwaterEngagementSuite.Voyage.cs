@@ -28,13 +28,22 @@ public partial class DeepwaterEngagementSuite
     private SyncTask<bool> _voyagePlaceTask;
     private VoyageSolve _voyageSolve;
     private VoyageScorer _uiScorer;
+    private VoyagePlacementRules.Result _lastPlacement;
     private int _selectedSolutionIndex = 0;
     private bool _voyageSolving;
     private bool _voyageTimedOut;
+    private bool _voyageWindowWasOpen;
+    private bool _voyageAutoSolvePending;
+    private int _voyageLastReadyChartCount = -1;
+    private int _voyageReadyChartStableFrames;
     private long _voyageNodesExplored;
     private long _voyageNodesPruned;
     private double _voyageElapsed;
     private System.Diagnostics.Stopwatch _voyageStopwatch;
+    private string _voyageBoardFingerprint;
+    private int _voyageSolveGeneration;
+
+    private const int VoyageChartStableFramesRequired = 12;
 
     public List<NormalInventoryItem> GetAvailableCharts()
     {
@@ -57,7 +66,7 @@ public partial class DeepwaterEngagementSuite
             var containerSize = containerRect.Size;
             var inventorySize = new Vector2i(
                 (int)Math.Round(containerSize.Width/chartSize.Width),
-                (int)Math.Round(containerSize.Height / chartSize.Height)); //TODO: is this gettable somewhere?
+                (int)Math.Round(containerSize.Height / chartSize.Height));
             var filtered = charts.Select(x =>
                 {
                     var coord = ((x.GetClientRectCache.TopLeft - containerRect.TopLeft).ToVector2Num()
@@ -226,118 +235,191 @@ public partial class DeepwaterEngagementSuite
         if (tree is not { IsValid: true, IsVisible: true })
         {
             _voyagePlaceTask = null;
+            _voyageWindowWasOpen = false;
+            _voyageAutoSolvePending = false;
+            _voyageLastReadyChartCount = -1;
+            _voyageReadyChartStableFrames = 0;
+            _voyageBoardFingerprint = null;
+            InvalidateVoyageSolveState(clearResults: true);
             return;
         }
 
         TaskUtils.RunOrRestart(ref _voyagePlaceTask, () => null);
 
+        if (!_voyageWindowWasOpen)
+        {
+            _voyageWindowWasOpen = true;
+            _voyageAutoSolvePending = true;
+            _voyageLastReadyChartCount = -1;
+            _voyageReadyChartStableFrames = 0;
+            _voyageBoardFingerprint = null;
+        }
+
+        var boardFingerprint = BuildVoyageBoardFingerprint(tree);
+        if (!string.Equals(boardFingerprint, _voyageBoardFingerprint, StringComparison.Ordinal))
+        {
+            _voyageBoardFingerprint = boardFingerprint;
+            InvalidateVoyageSolveState(clearResults: true);
+            _voyageAutoSolvePending = true;
+            _voyageLastReadyChartCount = -1;
+            _voyageReadyChartStableFrames = 0;
+        }
+
+        if (_voyageAutoSolvePending && _run is not { IsCompleted: false })
+            TryStartAutoVoyageSolve(tree);
+
         var modsPerTileIndex = GetTileMods(tree);
 
         var tiles = tree.Tiles;
-        if (settings.DrawComboLabels.Value)
+        var boardHasStrategyOrb = modsPerTileIndex.Values
+            .Any(tileMods => VoyagePlacementRules.HasStrategyOrb(tileMods.Select(m => m.RawName)));
+        var boardStrongTreasureAnchors = VoyagePlacementRules.IsStrongTreasureAnchors(
+            modsPerTileIndex.Values.SelectMany(tileMods => tileMods.Select(m => m.RawName)));
+
+        for (var index = 0; index < tiles.Count; index++)
         {
-            for (var index = 0; index < tiles.Count; index++)
+            var tile = tiles[index];
+            var mods = modsPerTileIndex.GetValueOrDefault(index) ?? [];
+            if (settings.ShowScoreDebugDetails.Value)
             {
-                var tile = tiles[index];
-                var mods = modsPerTileIndex.GetValueOrDefault(index) ?? [];
-                var tileCenter = tile.GetClientRectCache.Center.ToVector2Num();
-                var chart = tile.ItemContainer?.Entity?.GetComponent<DeepwaterChart>();
-                if (chart != null)
+                var tileTopLeft = tile.GetClientRectCache.TopLeft.ToVector2Num();
+                Graphics.DrawTextWithBackground($"({index / 3}, {index % 3})", tileTopLeft, Color.Black);
+            }
+            var tileCenter = tile.GetClientRectCache.Center.ToVector2Num();
+            var chart = tile.ItemContainer?.Entity?.GetComponent<DeepwaterChart>();
+            if (chart != null)
+            {
+                var chartModOffset = -10f;
+
+                if (VoyagePlacementRules.TrySpecialtyRoomLabel(chart.Room.Name, out var roomLabel))
                 {
-                    var chartModOffset = -10f;
-
-                    if (VoyagePlacementRules.TrySpecialtyRoomLabel(chart.Room.Name, out var roomLabel))
-                    {
-                        var roomText = roomLabel;
-                        var roomSize = Graphics.MeasureText(roomText);
-                        chartModOffset -= roomSize.Y;
-                        Graphics.DrawTextWithBackground(roomText, tileCenter + new Vector2(0, chartModOffset),
-                            Color.Violet, FontAlign.Center, Color.Black);
-                    }
-
-                    var chartMods = tile.ItemContainer.Entity.GetComponent<Mods>()?.ImplicitMods ?? [];
-                    foreach (var im in chartMods)
-                    {
-                        if (!Settings.VoyageSettings.ShowAllChartModifiers &&
-                            !VoyagePlacementRules.IsSpecialtyComboModifier(im.RawName))
-                            continue;
-
-                        var chartMod = Settings.VoyageSettings.ChartModifiers.Content
-                            .FirstOrDefault(cm => cm.Id.Value.Equals(im.RawName, StringComparison.OrdinalIgnoreCase));
-                        if (chartMod?.HighlightColor.Value is not { A: > 0 } color)
-                            continue;
-
-                        var displayName = chartMod.Label.Value is { Length: > 0 } label
-                            ? label
-                            : TrimChartPrefix(im.RawName);
-                        var prefix = chartMod.IsGlobal.Value ? "[G] " : "";
-                        var weight = chartMod.Weight.Value;
-                        var chartName = $"{prefix}{displayName}\n({weight:F1})";
-                        var textSize = Graphics.MeasureText(chartName);
-                        chartModOffset -= textSize.Y;
-                        Graphics.DrawTextWithBackground(chartName, tileCenter + new Vector2(0, chartModOffset),
-                            color, FontAlign.Center, Color.Black);
-                    }
+                    var roomText = roomLabel;
+                    var roomSize = Graphics.MeasureText(roomText);
+                    chartModOffset -= roomSize.Y;
+                    Graphics.DrawTextWithBackground(roomText, tileCenter + new Vector2(0, chartModOffset),
+                        Color.Orange, FontAlign.Center, Color.Black);
                 }
 
-                var strongTreasureAnchors = VoyagePlacementRules.IsStrongTreasureAnchors(
-                    mods.Select(m => m.RawName));
-                tileCenter = tileCenter + new Vector2(0, 10);
-                foreach (var itemMod in mods)
+                var chartMods = tile.ItemContainer.Entity.GetComponent<Mods>()?.ImplicitMods ?? [];
+                foreach (var im in chartMods)
                 {
-                    var isStrategy = VoyagePlacementRules.IsStrategyBorder(itemMod.RawName);
-                    var isTreasureHighlight = strongTreasureAnchors &&
-                                              VoyagePlacementRules.IsTreasureAnchorsBorder(itemMod.RawName);
-                    if (!Settings.VoyageSettings.ShowAllBorderModifiers && !isStrategy && !isTreasureHighlight)
+                    var isCombo = VoyagePlacementRules.IsSpecialtyComboModifier(im.RawName)
+                                  || (boardHasStrategyOrb &&
+                                      VoyagePlacementRules.IsIncreasedRareStrategyModifier(im.RawName));
+                    var show = Settings.VoyageSettings.ShowAllChartModifiers || isCombo;
+                    if (!show)
                         continue;
 
-                    var matchingSetting = Settings.VoyageSettings.BorderModifiers.Content
-                        .FirstOrDefault(c => c.Id.Value.Equals(itemMod.RawName, StringComparison.OrdinalIgnoreCase));
-                    var text = matchingSetting?.Abbreviation.Value is { Length: > 0 } abbv
-                        ? abbv
-                        : itemMod.RawName.StartsWith("DeepwaterBorder", StringComparison.Ordinal)
-                            ? itemMod.RawName["DeepwaterBorder".Length..]
-                            : itemMod.RawName;
-                    var color = matchingSetting?.HighlightColor.Value is { A: > 0 } c ? c : Color.Cyan;
-                    var size = Graphics.DrawTextWithBackground(text, tileCenter, color, FontAlign.Center, Color.Black);
-                    tileCenter.Y += size.Y;
+                    var chartMod = Settings.VoyageSettings.ChartModifiers.Content
+                        .FirstOrDefault(cm => cm.Id.Value.Equals(im.RawName, StringComparison.OrdinalIgnoreCase));
+                    if (!isCombo && chartMod?.HighlightColor.Value is not { A: > 0 })
+                        continue;
+
+                    var displayName = chartMod?.Label.Value is { Length: > 0 } label
+                        ? label
+                        : TrimChartPrefix(im.RawName);
+                    var prefix = chartMod?.IsGlobal.Value == true ? "[G] " : "";
+                    var weight = chartMod?.Weight.Value ?? 0;
+                    var chartName = chartMod != null
+                        ? $"{prefix}{displayName}\n({weight:F1})"
+                        : displayName;
+                    var textSize = Graphics.MeasureText(chartName);
+                    chartModOffset -= textSize.Y;
+                    var color = isCombo
+                        ? Color.Orange
+                        : chartMod.HighlightColor.Value;
+                    Graphics.DrawTextWithBackground(chartName, tileCenter + new Vector2(0, chartModOffset),
+                        color, FontAlign.Center, Color.Black);
                 }
             }
 
-            var charts = GetAvailableCharts();
-            var specialtyIndices = GetInventorySpecialtyIndices(charts);
-
-            for (int i = 0; i < charts.Count; i++)
+            tileCenter = tileCenter + new Vector2(0, 10);
+            foreach (var itemMod in mods)
             {
-                var pos = charts[i].GetClientRectCache.TopLeft.ToVector2Num();
-                if (specialtyIndices.Contains(i))
-                {
-                    var exclSize = Graphics.DrawTextWithBackground("!", pos, Color.Violet, Color.Black);
-                    pos.Y += exclSize.Y;
-                }
+                var isStrategy = VoyagePlacementRules.IsStrategyBorder(itemMod.RawName);
+                var isTreasure = boardStrongTreasureAnchors &&
+                                 VoyagePlacementRules.IsTreasureAnchorsBorder(itemMod.RawName);
+                var isCombo = isStrategy || isTreasure;
+                if (!Settings.VoyageSettings.ShowAllBorderModifiers && !isCombo)
+                    continue;
 
-                if (Settings.VoyageSettings.ShowChartInventoryInformation)
-                {
-                    var size = Graphics.DrawTextWithBackground($"#{i}", pos, Color.Black);
-                    var chartMods = charts[i].Entity.GetComponent<Mods>()?.ImplicitMods ?? [];
+                var matchingSetting = Settings.VoyageSettings.BorderModifiers.Content
+                    .FirstOrDefault(c => c.Id.Value.Equals(itemMod.RawName, StringComparison.OrdinalIgnoreCase));
+                var text = matchingSetting?.Abbreviation.Value is { Length: > 0 } abbv
+                    ? abbv
+                    : itemMod.RawName.StartsWith("DeepwaterBorder", StringComparison.Ordinal)
+                        ? itemMod.RawName["DeepwaterBorder".Length..]
+                        : itemMod.RawName;
+                var color = isCombo
+                    ? Color.Orange
+                    : matchingSetting?.HighlightColor.Value is { A: > 0 } c ? c : Color.Cyan;
+                var size = Graphics.DrawTextWithBackground(text, tileCenter, color, FontAlign.Center, Color.Black);
+                tileCenter.Y += size.Y;
+            }
+        }
 
-                    foreach (var chartMod in chartMods)
+        var charts = GetAvailableCharts();
+        var specialtyIndices = GetInventorySpecialtyIndices(charts);
+
+        for (int i = 0; i < charts.Count; i++)
+        {
+            var pos = charts[i].GetClientRectCache.TopLeft.ToVector2Num();
+            if (specialtyIndices.Contains(i))
+            {
+                var exclSize = Graphics.DrawTextWithBackground("!", pos, Color.Orange, Color.Black);
+                pos.Y += exclSize.Y;
+            }
+
+            if (Settings.VoyageSettings.ShowChartInventoryInformation)
+            {
+                var size = Graphics.DrawTextWithBackground($"#{i}", pos, Color.Black);
+                var chartMods = charts[i].Entity.GetComponent<Mods>()?.ImplicitMods ?? [];
+
+                foreach (var chartMod in chartMods)
+                {
+                    var chartSettings = Settings.VoyageSettings.ChartModifiers.Content
+                        .FirstOrDefault(cm => cm.Id.Value.Equals(chartMod.RawName, StringComparison.OrdinalIgnoreCase));
+                    if (chartSettings != null && !string.IsNullOrEmpty(chartSettings.Label.Value))
                     {
-                        var chartSettings = Settings.VoyageSettings.ChartModifiers.Content
-                            .FirstOrDefault(cm => cm.Id.Value.Equals(chartMod.RawName, StringComparison.OrdinalIgnoreCase));
-                        if (chartSettings != null && !string.IsNullOrEmpty(chartSettings.Label.Value))
-                        {
-                            pos.Y += size.Y;
-                            Graphics.DrawTextWithBackground(chartSettings.Label.Value, pos, chartSettings.HighlightColor, Color.Black);
-                        }
+                        pos.Y += size.Y;
+                        Graphics.DrawTextWithBackground(chartSettings.Label.Value, pos, chartSettings.HighlightColor, Color.Black);
                     }
                 }
             }
         }
 
+        DrawStrategyOnCompass(tree);
+
         if (settings.ShowOptimizerWindow.Value)
         {
             ShowVoyageOptimizerWindow(tree,tiles);
+        }
+    }
+
+    private void DrawStrategyOnCompass(VoyageWindow tree)
+    {
+        var placement = _lastPlacement ?? _voyageSolve?.Placement;
+        if (placement == null)
+            return;
+
+        var names = DescribeActiveStrategies(placement);
+        if (names.Count == 0)
+            return;
+
+        var clear = tree.ClearButton;
+        if (clear == null)
+            return;
+
+        var rect = clear.GetClientRectCache;
+        if (rect.Width <= 0 || rect.Height <= 0)
+            return;
+
+        var pos = new Vector2(rect.Center.X, rect.Top);
+        foreach (var name in names)
+        {
+            var size = Graphics.MeasureText(name);
+            pos.Y -= size.Y;
+            Graphics.DrawTextWithBackground(name, pos, Color.Orange, FontAlign.Center, Color.Black);
         }
     }
 
@@ -367,6 +449,174 @@ public partial class DeepwaterEngagementSuite
         return modsPerTileIndex;
     }
 
+    private static int CountReadyCharts(VoyageWindow tree)
+    {
+        var charts = tree?.AvailableCharts;
+        if (charts == null || charts.Count == 0)
+            return 0;
+
+        var ready = 0;
+        foreach (var chart in charts)
+        {
+            if (chart?.Item != null && chart.Item.TryGetComponent(out DeepwaterChart _))
+                ready++;
+        }
+
+        return ready;
+    }
+
+    private void TryStartAutoVoyageSolve(VoyageWindow tree)
+    {
+        var ready = CountReadyCharts(tree);
+        var total = tree.AvailableCharts?.Count ?? 0;
+
+        if (ready <= 0 || ready != total)
+        {
+            _voyageLastReadyChartCount = ready;
+            _voyageReadyChartStableFrames = 0;
+            return;
+        }
+
+        if (ready != _voyageLastReadyChartCount)
+        {
+            _voyageLastReadyChartCount = ready;
+            _voyageReadyChartStableFrames = 0;
+            return;
+        }
+
+        _voyageReadyChartStableFrames++;
+        if (_voyageReadyChartStableFrames < VoyageChartStableFramesRequired)
+            return;
+
+        _voyageAutoSolvePending = false;
+        StartVoyageSolve(tree);
+    }
+
+    private void StartVoyageSolve(VoyageWindow tree)
+    {
+        if (tree is not { IsValid: true, IsVisible: true })
+            return;
+        if (_run is { IsCompleted: false })
+        {
+            _voyageSolve?.Cancel();
+            _voyageAutoSolvePending = true;
+            return;
+        }
+
+        _voyageAutoSolvePending = false;
+        _voyageSolve?.Cancel();
+        _result = null;
+        _lastPlacement = null;
+        _selectedSolutionIndex = 0;
+        _voyageNodesExplored = 0;
+        _voyageNodesPruned = 0;
+        _voyageElapsed = 0;
+        _voyageTimedOut = false;
+        _voyageSolving = true;
+        _voyageStopwatch = System.Diagnostics.Stopwatch.StartNew();
+
+        var pieces = BuildMapPiecesFromAvailableCharts();
+        var tileBorders = BuildTileBorders(tree);
+        var timeLimitSetting = Settings.VoyageSettings.SolverTimeLimitSeconds.Value;
+        var useFastSolver = Settings.VoyageSettings.UseFastSolver.Value;
+        var strategyOptions = Settings.VoyageSettings.Strategies.ToOptions();
+        var generation = ++_voyageSolveGeneration;
+
+        _run = Task.Run(() =>
+        {
+            try
+            {
+                var session = new VoyageSolve();
+                if (generation != _voyageSolveGeneration)
+                    return;
+
+                _voyageSolve = session;
+
+                foreach (var r in session.Run(
+                             pieces,
+                             tileBorders,
+                             useFastSolver: useFastSolver,
+                             settings: new VoyagePlannerSettings(TimeLimitSeconds: timeLimitSetting),
+                             strategyOptions: strategyOptions))
+                {
+                    if (generation != _voyageSolveGeneration)
+                        return;
+                    _result = r;
+                    _voyageNodesExplored = r.NodesExplored;
+                    _voyageNodesPruned = r.NodesPruned;
+                    _uiScorer = session.Scorer;
+                }
+
+                if (generation != _voyageSolveGeneration)
+                    return;
+
+                _uiScorer = session.Scorer;
+                _lastPlacement = session.Placement;
+                LogPlacement(session.Placement);
+
+                if (_voyageStopwatch.Elapsed.TotalSeconds >= timeLimitSetting)
+                    _voyageTimedOut = true;
+            }
+            finally
+            {
+                if (generation == _voyageSolveGeneration)
+                    _voyageSolving = false;
+            }
+        });
+    }
+
+    private void InvalidateVoyageSolveState(bool clearResults)
+    {
+        _voyageSolveGeneration++;
+        _voyageSolve?.Cancel();
+        if (!clearResults)
+            return;
+
+        _result = null;
+        _lastPlacement = null;
+        _uiScorer = null;
+        _selectedSolutionIndex = 0;
+        _voyageNodesExplored = 0;
+        _voyageNodesPruned = 0;
+        _voyageElapsed = 0;
+        _voyageTimedOut = false;
+        if (_run is not { IsCompleted: false })
+            _voyageSolving = false;
+    }
+
+    private static string BuildVoyageBoardFingerprint(VoyageWindow tree)
+    {
+        var parts = new List<string>();
+        var borders = tree?.Data?.BorderMods;
+        if (borders != null)
+        {
+            foreach (var mod in borders)
+                parts.Add(mod?.RawName ?? "");
+        }
+
+        var charts = tree?.AvailableCharts;
+        if (charts != null)
+        {
+            foreach (var chart in charts)
+            {
+                if (chart?.Item == null)
+                {
+                    parts.Add("-");
+                    continue;
+                }
+
+                var room = chart.Item.TryGetComponent(out DeepwaterChart dc) ? dc.Room.Name ?? "" : "";
+                var mods = chart.Item.GetComponent<Mods>()?.ImplicitMods;
+                var modNames = mods == null
+                    ? ""
+                    : string.Join(',', mods.Select(m => m.RawName));
+                parts.Add(room + "|" + modNames);
+            }
+        }
+
+        return string.Join('\n', parts);
+    }
+
     private void ShowVoyageOptimizerWindow(VoyageWindow tree, List<VoyageTileElement> tiles)
     {
         if (!ImGui.Begin("Voyage Optimizer"))
@@ -376,47 +626,9 @@ public partial class DeepwaterEngagementSuite
         }
 
         _voyageSolving = _run is { IsCompleted: false };
-        
+
         if (ImGui.Button("Solve"))
-        {
-            _voyageSolve?.Cancel();
-            _result = null;
-            _selectedSolutionIndex = 0;
-            _voyageNodesExplored = 0;
-            _voyageNodesPruned = 0;
-            _voyageElapsed = 0;
-            _voyageTimedOut = false;
-            _voyageStopwatch = System.Diagnostics.Stopwatch.StartNew();
-            _run = Task.Run(() =>
-            {
-                var pieces = BuildMapPiecesFromAvailableCharts();
-                var tileBorders = BuildTileBorders(tree);
-                var timeLimitSetting = Settings.VoyageSettings.SolverTimeLimitSeconds.Value;
-
-                var session = new VoyageSolve();
-                _voyageSolve = session;
-
-                foreach (var r in session.Run(
-                             pieces,
-                             tileBorders,
-                             useFastSolver: Settings.VoyageSettings.UseFastSolver.Value,
-                             settings: new VoyagePlannerSettings(TimeLimitSeconds: timeLimitSetting)))
-                {
-                    _result = r;
-                    _voyageNodesExplored = r.NodesExplored;
-                    _voyageNodesPruned = r.NodesPruned;
-                    _uiScorer = session.Scorer;
-                }
-
-                _uiScorer = session.Scorer;
-                LogPlacement(session.Placement);
-
-                if (_voyageStopwatch.Elapsed.TotalSeconds >= timeLimitSetting)
-                    _voyageTimedOut = true;
-
-                _voyageSolving = false;
-            });
-        }
+            StartVoyageSolve(tree);
 
         if (_voyageSolve != null && _voyageSolving && !Settings.VoyageSettings.UseFastSolver.Value)
         {
@@ -449,24 +661,38 @@ public partial class DeepwaterEngagementSuite
 
         ImGui.Spacing();
 
-        if (_voyageSolving || _result != null)
+        if (_voyageSolving || _result != null || _lastPlacement != null)
         {
             ImGui.Text($"Nodes: {_voyageNodesExplored:N0} explored, {_voyageNodesPruned:N0} pruned");
+            DrawStrategyStatus();
         }
 
         if (_result == null || _result.Solutions.Count == 0)
         {
-            if (_voyageSolving)
+            if (_voyageAutoSolvePending)
+            {
+                var ready = CountReadyCharts(tree);
+                var total = tree.AvailableCharts?.Count ?? 0;
+                ImGui.TextColored(Color.Yellow.ToImguiVec4(),
+                    $"Waiting for charts... ({ready}/{total})");
+            }
+            else if (_voyageSolving)
             {
                 ImGui.TextColored(Color.Yellow.ToImguiVec4(), "Searching...");
             }
             else if (_voyageTimedOut)
             {
                 ImGui.TextColored(Color.Orange.ToImguiVec4(), "Time limit reached - no valid solution found.");
+                DrawStrategyReservationHint();
+            }
+            else if (_lastPlacement != null || _result != null)
+            {
+                ImGui.TextColored(Color.Orange.ToImguiVec4(), "No solutions found.");
+                DrawStrategyReservationHint();
             }
             else
             {
-                ImGui.TextColored(Color.Gray.ToImguiVec4(), "No solutions yet. Press Solve.");
+                ImGui.TextColored(Color.Gray.ToImguiVec4(), "No solutions yet. Opening voyage auto-solves.");
             }
 
             ImGui.End();
@@ -845,26 +1071,80 @@ public partial class DeepwaterEngagementSuite
         return tileBorders;
     }
 
-    private static void LogPlacement(VoyagePlacementRules.Result placement)
+    private void DrawStrategyStatus()
     {
+        var placement = _lastPlacement ?? _voyageSolve?.Placement;
         if (placement == null)
             return;
 
+        var names = DescribeActiveStrategies(placement);
+        if (names.Count == 0)
+        {
+            ImGui.TextColored(Color.Gray.ToImguiVec4(), "Free");
+            return;
+        }
+
+        foreach (var name in names)
+            ImGui.TextColored(Color.Orange.ToImguiVec4(), name);
+    }
+
+    private static List<string> DescribeActiveStrategies(VoyagePlacementRules.Result placement)
+    {
+        if (placement?.ActiveStrategies is { Count: > 0 } active)
+            return active.ToList();
+        return [];
+    }
+
+    private void DrawStrategyReservationHint()
+    {
+        var placement = _lastPlacement ?? _voyageSolve?.Placement;
+        var savedBits = FormatSavedChartBits(placement);
+        if (savedBits.Count == 0)
+            return;
+
+        ImGui.TextColored(Color.Yellow.ToImguiVec4(), "Reserving:");
+        foreach (var bit in savedBits)
+            ImGui.TextColored(Color.Yellow.ToImguiVec4(), $"- {bit}");
+    }
+
+    private static List<string> FormatSavedChartBits(VoyagePlacementRules.Result placement)
+    {
         var savedBits = new List<string>();
+        if (placement == null)
+            return savedBits;
+
         if (placement.SavedKisharaCount > 0)
-            savedBits.Add($"{placement.SavedKisharaCount} Kishara (place boss yourself)");
+            savedBits.Add($"{placement.SavedKisharaCount} Kishara");
+        if (placement.SavedNoEquipmentCount > 0)
+            savedBits.Add($"{placement.SavedNoEquipmentCount} No Equipment");
+        if (placement.SavedFracturedCount > 0)
+            savedBits.Add($"{placement.SavedFracturedCount} Fractured");
+        if (placement.SavedGoldenLanternsCount > 0)
+            savedBits.Add($"{placement.SavedGoldenLanternsCount} Golden Lanterns");
+        if (placement.SavedPantheonCount > 0)
+            savedBits.Add($"{placement.SavedPantheonCount} Pantheon");
+        if (placement.SavedSoulEaterCount > 0)
+            savedBits.Add($"{placement.SavedSoulEaterCount} Soul Eater");
+        if (placement.SavedRareFractureCount > 0)
+            savedBits.Add($"{placement.SavedRareFractureCount} Rare Fracture");
+        if (placement.SavedRarePossessedCount > 0)
+            savedBits.Add($"{placement.SavedRarePossessedCount} Rare Possessed");
         if (placement.SavedPelagicCount > 0)
             savedBits.Add($"{placement.SavedPelagicCount} Pelagic");
         if (placement.SavedFarmCount > 0)
-            savedBits.Add($"{placement.SavedFarmCount} Anchorfield (no-consume)");
+            savedBits.Add($"{placement.SavedFarmCount} Anchorfield");
         if (placement.SavedClamCount > 0)
-            savedBits.Add($"{placement.SavedClamCount} Clam (for Unique Amulet2)");
+            savedBits.Add($"{placement.SavedClamCount} Clam");
         if (placement.SavedUniqueAmuletCount > 0)
             savedBits.Add($"{placement.SavedUniqueAmuletCount} Unique Amulet2");
+        if (placement.SavedUniqueBeltCount > 0)
+            savedBits.Add($"{placement.SavedUniqueBeltCount} Unique Belt");
+        if (placement.SavedUniqueRingCount > 0)
+            savedBits.Add($"{placement.SavedUniqueRingCount} Unique Ring");
         if (placement.SavedStrongboxCount > 0)
-            savedBits.Add($"{placement.SavedStrongboxCount} boxes (Strongboxes/Diviner/Arcanist)");
+            savedBits.Add($"{placement.SavedStrongboxCount} boxes");
         if (placement.SavedOperativeBoxCount > 0)
-            savedBits.Add($"{placement.SavedOperativeBoxCount} Operative boxes");
+            savedBits.Add($"{placement.SavedOperativeBoxCount} Operative");
         if (placement.SavedStarfishCount > 0)
             savedBits.Add($"{placement.SavedStarfishCount} Starfish");
         if (placement.SavedAdjacentRareCount > 0)
@@ -873,6 +1153,15 @@ public partial class DeepwaterEngagementSuite
             savedBits.Add($"{placement.SavedRareVoyageCount} voyage rares");
         if (placement.SavedLostMessageCount > 0)
             savedBits.Add($"{placement.SavedLostMessageCount} Lost Message");
+        return savedBits;
+    }
+
+    private static void LogPlacement(VoyagePlacementRules.Result placement)
+    {
+        if (placement == null)
+            return;
+
+        var savedBits = FormatSavedChartBits(placement);
         if (savedBits.Count > 0)
             DebugWindow.LogMsg($"Voyage: saved {string.Join(", ", savedBits)} for better borders", 5);
         if (placement.Locks.Count > 0)
